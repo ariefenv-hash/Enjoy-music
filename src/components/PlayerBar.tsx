@@ -122,7 +122,7 @@ export function PlayerBar({ playback, title, lineStarts, playing, onDownloadLrc,
       <div className="playerbar__times t-mono" ref={timeRef}>
         0:00 / 0:00
       </div>
-      <div className="playerbar__center">
+      <div className="playerbar__center m-actions">
         <button className="m-icon-btn" title="上一句" onClick={() => jumpLine(-1)}>
           <IconPrev size={22} />
         </button>

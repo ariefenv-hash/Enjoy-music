@@ -79,7 +79,8 @@
   color: var(--md-onSurfaceVariant);
   overflow: hidden;
   flex-shrink: 0;
-  transition: background 0.2s ease, color 0.2s ease, transform 0.15s ease;
+  /* #1 形态语言：弹簧曲线统一（cubic-bezier(.34,1.56,.64,1)），press 变换含圆角形变 */
+  transition: background 0.2s ease, color 0.2s ease, transform 0.18s cubic-bezier(0.34, 1.56, 0.64, 1), border-radius 0.18s cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 .m-icon-btn::after {
   content: '';
@@ -97,7 +98,9 @@
   opacity: 0.16;
 }
 .m-icon-btn:active {
-  transform: scale(0.94);
+  /* #1 形态语言：按压膨胀 + 圆角方格化（md3 #18 §2.1⑤ 同源；原孤立 scale(.94) 退役） */
+  transform: scale(1.06);
+  border-radius: 12px;
 }
 .m-icon-btn.is-active {
   color: var(--md-primary);
@@ -119,13 +122,14 @@
   align-items: center;
   justify-content: center;
   box-shadow: 0 3px 6px 1px rgba(0, 0, 0, 0.15);
-  transition: transform 0.18s cubic-bezier(0.34, 1.4, 0.64, 1), box-shadow 0.2s ease, border-radius 0.25s ease;
+  transition: transform 0.18s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.2s ease, border-radius 0.25s ease;
 }
 .m-fab:hover {
   box-shadow: 0 5px 10px 2px rgba(0, 0, 0, 0.2);
 }
 .m-fab:active {
-  transform: scale(0.93);
+  /* #1 形态语言：按压膨胀，圆角变大趋圆（原孤立 scale(.93) 退役 → 与两侧 icon-btn 整排联动） */
+  transform: scale(1.05);
   border-radius: 50%;
 }
 
@@ -147,7 +151,7 @@
   font-weight: 600;
   color: var(--md-onSurface);
   border-right: 1px solid var(--md-outline);
-  transition: background 0.2s ease, color 0.2s ease;
+  transition: background 0.2s ease, color 0.2s ease, transform 0.18s cubic-bezier(0.34, 1.56, 0.64, 1);
   white-space: nowrap;
 }
 .m-seg__opt:last-child {
@@ -187,7 +191,8 @@
   border-radius: 16px;
   background: var(--md-surfaceContainerHighest);
   border: 2px solid var(--md-outline);
-  transition: background 0.2s ease, border-color 0.2s ease;
+  /* #1 形态语言：开/关两向按压同型挤压（transform 不影响布局盒，::before 热区保留） */
+  transition: background 0.2s ease, border-color 0.2s ease, transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1), border-radius 0.2s cubic-bezier(0.34, 1.56, 0.64, 1);
   flex-shrink: 0;
 }
 /* 开关热区外扩：本体 32px + 上下各扩 8px，触达 48px */
@@ -209,7 +214,7 @@
   border-radius: 50%;
   background: var(--md-outline);
   transform: translateY(-50%);
-  transition: all 0.22s cubic-bezier(0.4, 0, 0.2, 1);
+  transition: all 0.22s cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 .m-switch.is-on {
   background: var(--md-primary);
@@ -479,5 +484,84 @@
 @keyframes m-rotate {
   to {
     transform: rotate(360deg);
+  }
+}
+
+/* ==================== 全局形态语言：按钮按下整排挤压 + 圆角变换（#1 · md3 #18 §2.1⑤ 同源） ====================
+   范式（CSS 优先，零 JS）：:has() 容器感知整排联动（Chrome 105+ / Safari 15.4+ / Firefox 121+；
+   本项目为 WebGPU + Whisper 现代浏览器场景，可接受）——不支持 :has() 的浏览器自动跳过联动层，
+   降级为单体按压（下方按压层规则无条件生效）。
+   参数体系：按压项 scale(1.06) + 圆角方格化 12px；直接邻项 translateX(±8px) scale(.96) 圆角 14px；
+   远端项 scale(.94)；弹簧曲线全线统一 cubic-bezier(.34, 1.56, .64, 1)。
+   纪律①：.m-switch::before 热区外扩保留（触达 48px 不回退）——transform 不影响布局盒；
+   纪律②：prefers-reduced-motion 降级见文末。
+   */
+
+/* ---- 行成员排版锚（PlayerBar 播放排 / AnalysisPanel 头排 / 后续新增排复用） ---- */
+.m-actions .m-icon-btn,
+.m-actions .m-fab {
+  will-change: transform;
+}
+
+/* ---- 远端项让位（:where 置零特异性：保证被直接邻项规则覆盖） ---- */
+.m-actions:has(.m-icon-btn:active) :where(.m-icon-btn:not(:active)),
+.m-actions:has(.m-fab:active) :where(.m-icon-btn:not(:active)) {
+  transform: scale(0.94);
+}
+/* FAB 在同排按钮被按压时亦让位（居中播放键双向配合） */
+.m-actions:has(.m-icon-btn:active) .m-fab:not(:active) {
+  transform: scale(0.95);
+}
+
+/* ---- 直接邻项（按压项右侧成员）：反向让位 + 圆角中档 ---- */
+.m-actions .m-icon-btn:active + .m-icon-btn,
+.m-actions .m-fab:active + .m-icon-btn {
+  transform: translateX(8px) scale(0.96);
+  border-radius: 14px;
+}
+.m-actions .m-icon-btn:active + .m-fab {
+  transform: translateX(8px) scale(0.96);
+  border-radius: 22px;
+}
+/* ---- 直接邻项（按压项左侧成员）：反向让位 + 圆角中档 ---- */
+.m-actions .m-icon-btn:has(+ .m-icon-btn:active),
+.m-actions .m-icon-btn:has(+ .m-fab:active) {
+  transform: translateX(-8px) scale(0.96);
+  border-radius: 14px;
+}
+.m-actions .m-fab:has(+ .m-icon-btn:active) {
+  transform: translateX(-8px) scale(0.96);
+  border-radius: 22px;
+}
+
+/* ---- 分段按钮整排（.m-seg overflow:hidden 容器语义约束：只缩放不平移不单改圆角，
+        共享边框分段外形由容器统一承担——与 md3 tile-bounce 语言成体系不破格） ---- */
+.m-seg__opt:active {
+  transform: scale(0.95);
+}
+.m-seg:has(.m-seg__opt:active) :where(.m-seg__opt:not(:active)) {
+  transform: scale(0.975);
+}
+
+/* ---- 开关双向挤压（开/关两态按压同型；::before 热区不受 transform 影响） ---- */
+.m-switch:active {
+  transform: scale(0.92);
+  border-radius: 12px;
+}
+/* 旋钮果冻形变：关态横向拉伸 1.18/纵向压缩 .86；开态旋钮本体 24px，幅度收窄 */
+.m-switch:active::after {
+  transform: translateY(-50%) scale(1.18, 0.86);
+}
+.m-switch.is-on:active::after {
+  transform: translateY(-50%) scale(1.1, 0.9);
+}
+
+/* ---- 降级：减弱动效偏好（纪律②） ---- */
+@media (prefers-reduced-motion: reduce) {
+  .m-switch,
+  .m-seg__opt,
+  .m-icon-btn,
+  .m-fab {
+    transition-duration: 0.01ms !important;
   }
 }

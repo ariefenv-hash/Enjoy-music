@@ -78,7 +78,7 @@ export function AnalysisPanelDone({ project, deviceLabel, onReanalyze, onExportL
   }
   return (
     <div className="m-card">
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+      <div className="m-actions" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
         <IconCheck size={20} style={{ color: 'var(--md-primary)' }} />
         <div className="t-title" style={{ flex: 1 }}>分析完成</div>
         <button className="m-icon-btn" onClick={onReanalyze} title="重新分析">
