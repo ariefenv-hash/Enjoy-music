@@ -9,8 +9,8 @@ import { TopBar } from './components/TopBar'
 import { UploadPanel } from './components/UploadPanel'
 import { asrEngine, detectWebGPU } from './core/asr/engine'
 import {
-  deleteTrack, getTrackBlob, getResult, listAnalyzedIds, listTracks, loadPlaylistState,
-  putResult, putTrack, savePlaylistState, type TrackMeta,
+  deleteTrack, getTrackBlob, getResultEntry, listAnalyzedIds, listTracks, loadPlaylistState,
+  putResult, putTrack, resultKey, savePlaylistState, type TrackMeta,
 } from './core/idb'
 import { parseLyricsFile, serializeEnhancedLrc, type LyricLine } from './core/lyrics'
 import { Playback } from './core/player'
@@ -35,6 +35,8 @@ export default function App() {
   const [tracks, setTracks] = useState<TrackMeta[]>([])
   const [currentId, setCurrentId] = useState<string | null>(null)
   const [analyzedIds, setAnalyzedIds] = useState<Set<string>>(new Set())
+  /** #3：缓存命中时记 savedAt，供「已载入缓存（分析于 X）」提示（开始新分析/未命中即清） */
+  const [cacheHitAt, setCacheHitAt] = useState<number | null>(null)
   const [lyricsText, setLyricsText] = useState<string | null>(null)
   const [lyricsName, setLyricsName] = useState<string | null>(null)
   const [project, setProject] = useState<SongProject | null>(null)
@@ -180,10 +182,17 @@ export default function App() {
         return
       }
       await playback.load(blob)
-      const cached = await getResult<SongProject>(id)
-      if (cached && isProjectValid(cached)) {
-        setProject(cached)
+      // #3：切歌两级查询——demo 内置演示数据恒定键优先（settings 无关恒命中，原版 demo 体验零回归），
+      // 其余曲目按当前 settings 精确复合键查（settings 变更后旧结果不误载入）
+      const entry =
+        (await getResultEntry<SongProject>(`${id}|demo`)) ??
+        (await getResultEntry<SongProject>(resultKey(id, settings, lyricsText)))
+      if (entry && isProjectValid(entry.project)) {
+        setProject(entry.project)
+        setCacheHitAt(entry.savedAt)
         if (opts.autoplay) void playback.play()
+      } else {
+        setCacheHitAt(null)
       }
     } catch (e) {
       setError(`切歌失败：${e instanceof Error ? e.message : String(e)}`)
@@ -221,9 +230,24 @@ export default function App() {
     setLyricsName(f.name)
   }
 
-  const startAnalysis = async () => {
+  /** #3 分析入口：非 force 先按当前 settings 复合键查缓存，命中直接载入不跑 Whisper（§四原文）；
+   *  未命中走 analyze() → 成功写入新键条目。force = 强制重新分析（AnalysisPanel 入口，跳过命中查询，
+   *  新条目覆盖同键）；settings 四字段任一变化自动走新缓存条目（§五失效规则） */
+  const startAnalysis = async (opts: { force?: boolean } = {}) => {
     if (!currentId || analyzing) return
     setError(null)
+    if (!opts.force) {
+      try {
+        const hit = await getResultEntry<SongProject>(resultKey(currentId, settings, lyricsText))
+        if (hit && isProjectValid(hit.project)) {
+          setProject(hit.project)
+          setCacheHitAt(hit.savedAt)
+          void playback.play()
+          return
+        }
+      } catch { /* IDB 不可用时直接走真实分析 */ }
+    }
+    setCacheHitAt(null)
     setAnalyzing(true)
     setProgress(null)
     cancelRef.current = { aborted: false }
@@ -235,8 +259,8 @@ export default function App() {
         { onProgress: setProgress, signal: cancelRef.current },
       )
       setProject(p)
-      // #2 实时持久化：分析成功即随曲目入库（切歌/刷新命中直接复现——数据层与 #3 车道共享）
-      await putResult(currentId, p)
+      // #2/#3：分析成功即随曲目入库（复合键 = trackId + settings 四字段摘要，切歌/刷新/重开命中直接复现）
+      await putResult(resultKey(currentId, settings, lyricsText), p)
       void refreshAnalyzedIds()
       void playback.play()
     } catch (e) {
@@ -287,7 +311,8 @@ export default function App() {
         },
       }
       setProject(demoProject)
-      await putResult(meta.id, demoProject)
+      // #3：demo 内置演示数据用恒定键 `${id}|demo`（非真实分析产物 settings 无关恒命中）
+      await putResult(`${meta.id}|demo`, demoProject)
       void refreshAnalyzedIds()
       await playback.play()
     } catch {
@@ -371,10 +396,16 @@ export default function App() {
           )}
           {project && !analyzing && (
             <>
+              {/* #3：缓存命中提示（§四 UI 可感知——避免用户以为没生效） */}
+              {cacheHitAt != null && (
+                <div className="m-card" style={{ border: '1px solid var(--md-primary)', color: 'var(--md-onSurface)' }}>
+                  已载入缓存（分析于 {new Date(cacheHitAt).toLocaleString()}）· 可点下方「强制重新分析」
+                </div>
+              )}
               <AnalysisPanelDone
                 project={project}
                 deviceLabel={deviceLabel}
-                onReanalyze={startAnalysis}
+                onReanalyze={() => void startAnalysis({ force: true })}
                 onExportLrc={exportLrc}
               />
               <button className="m-btn m-btn--outlined" style={{ justifyContent: 'center' }} onClick={() => setProject(null)}>
@@ -391,7 +422,7 @@ export default function App() {
               lyricsName={lyricsName}
               onPickAudio={(files) => void handlePickAudioFiles(files)}
               onPickLyrics={(f) => void handlePickLyrics(f)}
-              onStart={startAnalysis}
+              onStart={() => void startAnalysis()}
               canStart={!!currentId && !analyzing}
               onDemo={() => void loadDemo()}
             />
@@ -442,7 +473,7 @@ export default function App() {
           if (!project) return
           const next: SongProject = { ...project, lines, meta: { ...project.meta, source: project.meta.source === 'demo' ? 'demo' : project.meta.source } }
           setProject(next)
-          if (currentId) void putResult(currentId, next) // #2：编辑即写回曲库缓存
+          if (currentId) void putResult(resultKey(currentId, settings, lyricsText), next) // #2/#3：编辑即写回当前 settings 档位复合键
         }}
       />
 

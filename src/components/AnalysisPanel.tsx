@@ -81,7 +81,7 @@ export function AnalysisPanelDone({ project, deviceLabel, onReanalyze, onExportL
       <div className="m-actions" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
         <IconCheck size={20} style={{ color: 'var(--md-primary)' }} />
         <div className="t-title" style={{ flex: 1 }}>分析完成</div>
-        <button className="m-icon-btn" onClick={onReanalyze} title="重新分析">
+        <button className="m-icon-btn" onClick={onReanalyze} title="强制重新分析（跳过缓存，#3）" aria-label="强制重新分析">
           <IconRefresh size={19} />
         </button>
         <button className="m-icon-btn" onClick={onExportLrc} title="导出增强 LRC">

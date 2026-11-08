@@ -101,20 +101,28 @@ export async function getTrackBlob(id: string): Promise<Blob | null> {
   }
 }
 
-/** 删除曲目（含关联分析结果） */
+/** 删除曲目（含关联分析结果——#3：前缀删除，覆盖该 trackId 全部 settings 档位复合键条目） */
 export async function deleteTrack(id: string): Promise<void> {
   const db = await openDb()
   try {
+    const keys = await new Promise<IDBValidKey[]>((resolve, reject) => {
+      const req = db.transaction(STORE_RESULTS, 'readonly').objectStore(STORE_RESULTS).getAllKeys()
+      req.onsuccess = () => resolve(req.result as IDBValidKey[])
+      req.onerror = () => reject(req.error ?? new Error('IndexedDB 读取失败'))
+    })
     const tx = db.transaction([STORE_TRACKS, STORE_RESULTS], 'readwrite')
     tx.objectStore(STORE_TRACKS).delete(id)
-    tx.objectStore(STORE_RESULTS).delete(id)
+    for (const k of keys) {
+      if (String(k).split('|')[0] === id) tx.objectStore(STORE_RESULTS).delete(k)
+    }
     await txDone(tx)
   } finally {
     db.close()
   }
 }
 
-/** 写入分析结果（keyPath trackId；SongProject 纯 JSON 可结构化克隆） */
+/** 写入分析结果（keyPath trackId；SongProject 纯 JSON 可结构化克隆）
+ *  #3：键语义升级为复合键（resultKey 产出），settings 四字段任一变化即新条目不串档 */
 export async function putResult(trackId: string, project: unknown): Promise<void> {
   const db = await openDb()
   try {
@@ -126,15 +134,18 @@ export async function putResult(trackId: string, project: unknown): Promise<void
   }
 }
 
-/** 读分析结果（无则 null） */
-export async function getResult<T = unknown>(trackId: string): Promise<T | null> {
+/** 读分析结果条目（含 savedAt 供「已载入缓存（分析于 X）」提示；无则 null）
+ *  #3：与 getResult 二选一，命中提示需要 savedAt，统一走本函数 */
+export async function getResultEntry<T = unknown>(
+  trackId: string,
+): Promise<{ project: T; savedAt: number } | null> {
   const db = await openDb()
   try {
-    return await new Promise<T | null>((resolve, reject) => {
+    return await new Promise<{ project: T; savedAt: number } | null>((resolve, reject) => {
       const req = db.transaction(STORE_RESULTS, 'readonly').objectStore(STORE_RESULTS).get(trackId)
       req.onsuccess = () => {
-        const row = req.result as { trackId: string; project: T } | undefined
-        resolve(row?.project ?? null)
+        const row = req.result as { trackId: string; project: T; savedAt?: number } | undefined
+        resolve(row ? { project: row.project, savedAt: row.savedAt ?? 0 } : null)
       }
       req.onerror = () => reject(req.error ?? new Error('IndexedDB 读取失败'))
     })
@@ -143,13 +154,21 @@ export async function getResult<T = unknown>(trackId: string): Promise<T | null>
   }
 }
 
-/** 全量已分析 trackId 集（列表「已分析」标记用，不读结果内容） */
+/** 读分析结果（无则 null；纯结果便捷封装） */
+export async function getResult<T = unknown>(trackId: string): Promise<T | null> {
+  const entry = await getResultEntry<T>(trackId)
+  return entry?.project ?? null
+}
+
+/** 全量已分析 trackId 集（列表「已分析」标记用，不读结果内容）
+ *  #3：复合键体系下返回**前缀集**（split('|')[0] 去重）——任意 settings 档位有缓存即标记，
+ *  精确命中仍由调用方按当前 resultKey 查询 */
 export async function listAnalyzedIds(): Promise<Set<string>> {
   const db = await openDb()
   try {
     return await new Promise<Set<string>>((resolve, reject) => {
       const req = db.transaction(STORE_RESULTS, 'readonly').objectStore(STORE_RESULTS).getAllKeys()
-      req.onsuccess = () => resolve(new Set((req.result as IDBValidKey[]).map(String)))
+      req.onsuccess = () => resolve(new Set((req.result as IDBValidKey[]).map((k) => String(k).split('|')[0])))
       req.onerror = () => reject(req.error ?? new Error('IndexedDB 读取失败'))
     })
   } finally {
@@ -158,6 +177,24 @@ export async function listAnalyzedIds(): Promise<Set<string>> {
 }
 
 // ---------- 播放列表序列与选中项（轻量，localStorage 改动即写） ----------
+
+/** #3 分析结果复合缓存键：`trackId|preset|model|lang|v|lyricsHash`
+ *  - 议题 §五失效规则口径：model 档位（preset+customModel）/ language / vocalEnhance / lyricsText
+ *    四字段一起进键，任一变化自动走新缓存条目，最简单且不串档；
+ *  - 主键保留 trackId（比议题 §二 fileName+size+duration 建议键更强：同 trackId 的 Blob 本体
+ *    不可变，内容恒定，「同名不同曲」天然区分——内容采样不再需要，等价性论证入交付帖）；
+ *  - lyricsText 用 djb2 十六进制摘要（整篇歌词不直接入键，防键过长）。
+ *  - demo 内置演示数据用恒定键 `${trackId}|demo`（非真实分析产物，settings 无关，恒命中） */
+export function resultKey(
+  trackId: string,
+  s: { preset: string; customModel: string; language: string; vocalEnhance: boolean },
+  lyricsText: string | null,
+): string {
+  let h = 5381
+  const text = lyricsText ?? ''
+  for (let i = 0; i < text.length; i++) h = ((h << 5) + h + text.charCodeAt(i)) >>> 0
+  return `${trackId}|${s.preset}|${s.customModel}|${s.language}|${s.vocalEnhance ? 'v' : 'nv'}|${h.toString(16)}`
+}
 
 const PLAYLIST_KEY = 'md3-karaoke-playlist'
 
