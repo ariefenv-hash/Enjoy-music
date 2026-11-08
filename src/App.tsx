@@ -3,10 +3,15 @@ import { AnalysisPanelDone, AnalysisPanelRunning } from './components/AnalysisPa
 import { EditDialog } from './components/EditDialog'
 import { LyricsStage } from './components/LyricsStage'
 import { PlayerBar } from './components/PlayerBar'
+import { PlaylistCard } from './components/PlaylistCard'
 import { SettingsSheet } from './components/SettingsSheet'
 import { TopBar } from './components/TopBar'
 import { UploadPanel } from './components/UploadPanel'
 import { asrEngine, detectWebGPU } from './core/asr/engine'
+import {
+  deleteTrack, getTrackBlob, getResult, listAnalyzedIds, listTracks, loadPlaylistState,
+  putResult, putTrack, savePlaylistState, type TrackMeta,
+} from './core/idb'
 import { parseLyricsFile, serializeEnhancedLrc, type LyricLine } from './core/lyrics'
 import { Playback } from './core/player'
 import { analyze } from './core/pipeline'
@@ -26,9 +31,10 @@ function loadSettings(): AppSettings {
 export default function App() {
   const [settings, setSettings] = useState<AppSettings>(loadSettings)
   const [webgpu, setWebgpu] = useState<boolean | null>(null)
-  const [audioFile, setAudioFile] = useState<File | Blob | null>(null)
-  const [audioName, setAudioName] = useState<string | null>(null)
-  const [audioSize, setAudioSize] = useState<number | null>(null)
+  // #2 多曲导入：曲库元数据（Blob 只存 IndexedDB，state 不持引用副本——存储纪律 §五）
+  const [tracks, setTracks] = useState<TrackMeta[]>([])
+  const [currentId, setCurrentId] = useState<string | null>(null)
+  const [analyzedIds, setAnalyzedIds] = useState<Set<string>>(new Set())
   const [lyricsText, setLyricsText] = useState<string | null>(null)
   const [lyricsName, setLyricsName] = useState<string | null>(null)
   const [project, setProject] = useState<SongProject | null>(null)
@@ -40,9 +46,11 @@ export default function App() {
   const [editOpen, setEditOpen] = useState(false)
   const [dragOver, setDragOver] = useState(false)
   const cancelRef = useRef({ aborted: false })
+  const hydratedRef = useRef(false) // #2：曲库从 IDB 恢复完成前不落盘（防 mount 空值覆写已有曲库）
   const playbackRef = useRef<Playback | null>(null)
   if (!playbackRef.current) playbackRef.current = new Playback()
   const playback = playbackRef.current
+  const currentTrack = tracks.find((t) => t.id === currentId) ?? null
 
   // 主题
   useEffect(() => {
@@ -69,6 +77,46 @@ export default function App() {
   // 播放状态
   useEffect(() => playback.onState(() => setPlaying(playback.playing)), [playback])
 
+  // #2 播放列表顺序 + 当前选中项实时落盘（改动即写，不等关闭）
+  // 水合守卫：mount 首挂（tracks=[]）不得覆写 localStorage 里已有的曲库序列
+  useEffect(() => {
+    if (!hydratedRef.current) return
+    savePlaylistState(tracks.map((t) => t.id), currentId)
+  }, [tracks, currentId])
+
+  // #2 二期：启动时恢复上次曲库（音频从 IDB 读，不要求用户重选；不自动播——浏览器自动播放限制）
+  useEffect(() => {
+    let cancelled = false
+    void (async () => {
+      try {
+        const metas = await listTracks()
+        if (cancelled) return
+        const saved = loadPlaylistState()
+        const byId = new Map(metas.map((m) => [m.id, m]))
+        const orderIdx = new Map(saved.order.map((id, i) => [id, i]))
+        // 序列内的按保存顺序，序列外的（旧版本遗留）按入库时间排尾
+        const ordered = [...metas].sort((a, b) => {
+          const ia = orderIdx.has(a.id) ? orderIdx.get(a.id)! : Number.MAX_SAFE_INTEGER
+          const ib = orderIdx.has(b.id) ? orderIdx.get(b.id)! : Number.MAX_SAFE_INTEGER
+          return ia !== ib ? ia - ib : a.addedAt - b.addedAt
+        })
+        setTracks(ordered)
+        setAnalyzedIds(await listAnalyzedIds())
+        const restoreId = saved.currentId && byId.has(saved.currentId)
+          ? saved.currentId
+          : ordered[0]?.id ?? null
+        if (restoreId) await selectTrack(restoreId, { autoplay: false })
+        hydratedRef.current = true // 恢复完成后开启落盘（此后改动即写）
+      } catch {
+        /* 曲库恢复失败不阻塞首屏（隐私模式 IDB 不可用等） */
+      } finally {
+        hydratedRef.current = true // 恢复异常也开启落盘（空曲库态为合法初态）
+      }
+    })()
+    return () => { cancelled = true }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   // 全屏拖拽上传
   useEffect(() => {
     const over = (e: DragEvent) => {
@@ -81,8 +129,9 @@ export default function App() {
     const drop = (e: DragEvent) => {
       e.preventDefault()
       setDragOver(false)
-      const f = e.dataTransfer?.files?.[0]
-      if (f) void handlePickAudio(f)
+      // #2 多文件：全量读取而非 [0]
+      const fs = Array.from(e.dataTransfer?.files ?? []).filter((f) => f.type.startsWith('audio/') || /\.(mp3|wav|ogg|m4a|flac|aac|opus|webm)$/i.test(f.name))
+      if (fs.length) void handlePickAudioFiles(fs)
     }
     window.addEventListener('dragover', over)
     window.addEventListener('dragleave', leave)
@@ -94,14 +143,75 @@ export default function App() {
     }
   }, [])
 
-  const handlePickAudio = async (f: File | Blob) => {
+  /** #2 多曲导入：全部入库（Blob 即写 IDB），首个若无选中则选中；state 只存元数据 */
+  const handlePickAudioFiles = async (files: File[] | FileList) => {
     setError(null)
-    setAudioFile(f)
-    setAudioName(f instanceof File ? f.name : 'demo.mp3')
-    setAudioSize(f.size)
+    const list = Array.from(files)
+    if (!list.length) return
+    const added: TrackMeta[] = []
+    for (const f of list) {
+      try {
+        added.push(await putTrack(f, f.name))
+      } catch {
+        setError(`曲目「${f.name}」入库失败（IndexedDB 不可用或空间不足）`)
+      }
+    }
+    if (added.length) {
+      setTracks((prev) => [...prev, ...added])
+      void refreshAnalyzedIds()
+      if (!currentId) await selectTrack(added[0].id, { autoplay: false })
+    }
+  }
+
+  const refreshAnalyzedIds = async () => {
+    try { setAnalyzedIds(await listAnalyzedIds()) } catch { /* 无阻化 */ }
+  }
+
+  /** #2 切歌：Blob 按 id 从 IDB 现取；已有缓存结果直接载入（一期建议⑤，数据层归 #3 车道细化） */
+  const selectTrack = async (id: string, opts: { autoplay?: boolean } = {}) => {
+    setError(null)
+    setCurrentId(id)
     setProject(null)
     setProgress(null)
-    await playback.load(f)
+    try {
+      const blob = await getTrackBlob(id)
+      if (!blob) {
+        setError('曲目音频读取失败（可能已被浏览器清理 IndexedDB 数据）')
+        return
+      }
+      await playback.load(blob)
+      const cached = await getResult<SongProject>(id)
+      if (cached && isProjectValid(cached)) {
+        setProject(cached)
+        if (opts.autoplay) void playback.play()
+      }
+    } catch (e) {
+      setError(`切歌失败：${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+
+  /** 缓存结果有效性兜底（缺核心字段即视为无效，不直接载入；失效规则细化归 #3 车道） */
+  const isProjectValid = (p: SongProject | null | undefined): p is SongProject =>
+    !!p && Array.isArray(p.lines) && typeof p.duration === 'number' && !!p.meta
+
+  /** #2 移除曲目：IDB（含关联结果）+ 序列即时落盘；删当前项则选中邻位 */
+  const removeTrack = async (id: string) => {
+    try {
+      await deleteTrack(id)
+    } catch { /* IDB 不可用时仍清理 UI 序列 */ }
+    // 闭包快照而非 updater 内做副作用（React setState updater 必须纯函数）
+    const idx = tracks.findIndex((t) => t.id === id)
+    const next = tracks.filter((t) => t.id !== id)
+    setTracks(next)
+    if (id === currentId) {
+      const neighbor = next[Math.min(idx, next.length - 1)] ?? null
+      if (neighbor) void selectTrack(neighbor.id, { autoplay: false })
+      else {
+        setCurrentId(null)
+        setProject(null)
+      }
+    }
+    void refreshAnalyzedIds()
   }
 
   const handlePickLyrics = async (f: File) => {
@@ -112,17 +222,22 @@ export default function App() {
   }
 
   const startAnalysis = async () => {
-    if (!audioFile || analyzing) return
+    if (!currentId || analyzing) return
     setError(null)
     setAnalyzing(true)
     setProgress(null)
     cancelRef.current = { aborted: false }
     try {
+      const blob = await getTrackBlob(currentId)
+      if (!blob) throw new Error('音频读取失败（IndexedDB）')
       const p = await analyze(
-        { file: audioFile, fileName: audioName ?? 'audio', lyricsText: lyricsText ?? undefined, settings },
+        { file: blob, fileName: currentTrack?.name ?? 'audio', lyricsText: lyricsText ?? undefined, settings },
         { onProgress: setProgress, signal: cancelRef.current },
       )
       setProject(p)
+      // #2 实时持久化：分析成功即随曲目入库（切歌/刷新命中直接复现——数据层与 #3 车道共享）
+      await putResult(currentId, p)
+      void refreshAnalyzedIds()
       void playback.play()
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
@@ -148,8 +263,12 @@ export default function App() {
         fetch(`${base}demo/demo.elrc`).then((r) => r.text()),
       ])
       const lines = parseLyricsFile(lrcText).map((l, i) => ({ ...l, index: i }))
-      await handlePickAudio(new File([mp3], 'demo.mp3', { type: 'audio/mpeg' }))
-      setProject({
+      // #2：演示曲同样入曲库持久化（刷新后仍在曲库且已分析）
+      const meta = await putTrack(mp3, 'demo.mp3（演示曲）')
+      setTracks((prev) => [...prev.filter((t) => t.id !== meta.id), meta])
+      setCurrentId(meta.id)
+      await playback.load(mp3)
+      const demoProject: SongProject = {
         fileName: 'demo.mp3（演示曲）',
         duration: playback.duration || 32.5,
         lines,
@@ -166,7 +285,10 @@ export default function App() {
           stages: {},
           createdAt: Date.now(),
         },
-      })
+      }
+      setProject(demoProject)
+      await putResult(meta.id, demoProject)
+      void refreshAnalyzedIds()
       await playback.play()
     } catch {
       setError('演示曲加载失败')
@@ -216,13 +338,36 @@ export default function App() {
         </section>
 
         <aside className="side">
+          {/* #2 本地曲库：点选切歌（缓存命中直接载入）· 移除即时落盘 */}
+          <PlaylistCard
+            tracks={tracks}
+            currentId={currentId}
+            analyzedIds={analyzedIds}
+            onSelect={(id) => void selectTrack(id, { autoplay: false })}
+            onRemove={(id) => void removeTrack(id)}
+            onImportClick={() => {
+              // 追加导入：触发隐藏 input（复用 UploadPanel audioRef 语义）——直接派发到全局 picker
+              const input = document.createElement('input')
+              input.type = 'file'
+              input.accept = 'audio/*,.mp3,.wav,.m4a,.flac,.ogg,.aac'
+              input.multiple = true
+              input.style.display = 'none'
+              input.onchange = () => {
+                const fs = Array.from(input.files ?? [])
+                if (fs.length) void handlePickAudioFiles(fs)
+                input.remove()
+              }
+              document.body.appendChild(input)
+              input.click()
+            }}
+          />
           {error && (
             <div className="m-card" style={{ border: '1px solid var(--md-error)', color: 'var(--md-onSurface)' }}>
               {error}
             </div>
           )}
           {analyzing && progress && (
-            <AnalysisPanelRunning progress={progress} fileName={audioName ?? ''} onCancel={cancelAnalysis} />
+            <AnalysisPanelRunning progress={progress} fileName={currentTrack?.name ?? ''} onCancel={cancelAnalysis} />
           )}
           {project && !analyzing && (
             <>
@@ -241,23 +386,23 @@ export default function App() {
             <UploadPanel
               settings={settings}
               onSettings={(patch) => setSettings((s) => ({ ...s, ...patch }))}
-              audioName={audioName}
-              audioSize={audioSize}
+              audioName={currentTrack?.name ?? null}
+              audioSize={currentTrack?.size ?? null}
               lyricsName={lyricsName}
-              onPickAudio={(f) => void handlePickAudio(f)}
+              onPickAudio={(files) => void handlePickAudioFiles(files)}
               onPickLyrics={(f) => void handlePickLyrics(f)}
               onStart={startAnalysis}
-              canStart={!!audioFile && !analyzing}
+              canStart={!!currentId && !analyzing}
               onDemo={() => void loadDemo()}
             />
           )}
           {project && !analyzing && (
             <div className="m-card" style={{ padding: 16 }}>
               <div className="t-label" style={{ color: 'var(--md-onSurfaceVariant)', marginBottom: 8 }}>音频信息</div>
-              <div className="t-body" style={{ wordBreak: 'break-all' }}>{audioName ?? project.fileName}</div>
-              {audioSize != null && (
+              <div className="t-body" style={{ wordBreak: 'break-all' }}>{currentTrack?.name ?? project.fileName}</div>
+              {currentTrack?.size != null && (
                 <div className="t-body" style={{ color: 'var(--md-onSurfaceVariant)', marginTop: 4 }}>
-                  {audioSize > 1048576 ? `${(audioSize / 1048576).toFixed(1)} MB` : `${(audioSize / 1024).toFixed(0)} KB`}
+                  {currentTrack.size > 1048576 ? `${(currentTrack.size / 1048576).toFixed(1)} MB` : `${(currentTrack.size / 1024).toFixed(0)} KB`}
                 </div>
               )}
               {lyricsName && (
@@ -272,7 +417,7 @@ export default function App() {
 
       <PlayerBar
         playback={playback}
-        title={project?.fileName ?? audioName ?? '未加载音频'}
+        title={project?.fileName ?? currentTrack?.name ?? '未加载音频'}
         lineStarts={lineStarts}
         playing={playing}
         onDownloadLrc={exportLrc}
@@ -295,7 +440,9 @@ export default function App() {
         onClose={() => setEditOpen(false)}
         onSave={(lines: LyricLine[]) => {
           if (!project) return
-          setProject({ ...project, lines, meta: { ...project.meta, source: project.meta.source === 'demo' ? 'demo' : project.meta.source } })
+          const next: SongProject = { ...project, lines, meta: { ...project.meta, source: project.meta.source === 'demo' ? 'demo' : project.meta.source } }
+          setProject(next)
+          if (currentId) void putResult(currentId, next) // #2：编辑即写回曲库缓存
         }}
       />
 

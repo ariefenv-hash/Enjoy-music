@@ -9,7 +9,7 @@ interface Props {
   audioName: string | null
   audioSize: number | null
   lyricsName: string | null
-  onPickAudio: (f: File) => void
+  onPickAudio: (files: File[]) => void
   onPickLyrics: (f: File) => void
   onStart: () => void
   canStart: boolean
@@ -30,9 +30,16 @@ export function UploadPanel(props: Props) {
   const drop = (e: React.DragEvent, kind: 'audio' | 'lyrics') => {
     e.preventDefault()
     setOver(null)
+    if (kind === 'audio') {
+      // #2 多曲导入：音频 drop 全量读取（多文件一并入库）
+      const fs = Array.from(e.dataTransfer.files ?? []).filter(
+        (f) => f.type.startsWith('audio/') || /\.(mp3|wav|ogg|m4a|flac|aac|opus|webm)$/i.test(f.name),
+      )
+      if (fs.length) onPickAudio(fs)
+      return
+    }
     const f = e.dataTransfer.files?.[0]
     if (!f) return
-    if (kind === 'audio') onPickAudio(f)
     else onPickLyrics(f)
   }
 
@@ -61,7 +68,7 @@ export function UploadPanel(props: Props) {
           </div>
         ) : (
           <>
-            <div className="dropzone__title">拖拽音频文件到此处，或点击选择</div>
+            <div className="dropzone__title">拖拽音频文件到此处，或点击选择（支持多选）</div>
             <div className="dropzone__hint">支持 mp3 / wav / m4a / flac / ogg，建议 ≤ 60MB</div>
           </>
         )}
@@ -69,11 +76,13 @@ export function UploadPanel(props: Props) {
           ref={audioRef}
           type="file"
           accept="audio/*,.mp3,.wav,.m4a,.flac,.ogg,.aac"
+          multiple
           className="sr-only"
           style={{ display: 'none' }}
           onChange={(e) => {
-            const f = e.target.files?.[0]
-            if (f) onPickAudio(f)
+            // #2 多曲导入：files 全量读取而非 [0]
+            const fs = Array.from(e.target.files ?? [])
+            if (fs.length) onPickAudio(fs)
             e.target.value = ''
           }}
         />
